@@ -53,7 +53,40 @@
    ============================================================================= */
 
 // 1. Réglages -----------------------------------------------------------------
-const END = 22.6;                 // durée de la compilation (secondes)
+const END = 22.6;                 // fin de la chronologie d'origine (temps « histoire », en secondes)
+const DURATION = 12;              // durée réelle à l'écran (secondes)
+
+// Le temps réel (0 → 12 s) est déformé vers le temps d'origine (0 → 22,6 s) :
+// chaque étape a son propre rythme. [temps réel, temps d'origine]
+const WARP = [
+  [0.0, 0.0],    // départ
+  [0.45, 2.2],   // nuage de points : un éclair
+  [2.1, 7.8],    // tiges et feuilles : poussée rapide, nerveuse
+  [2.9, 9.6],    // pédicelles + éclat rose : ça jaillit
+  [6.0, 13.4],   // ouverture des fleurs : on ralentit, on savoure
+  [8.0, 16.8],   // pigments : la couleur coule
+  [8.7, 18.2],   // le fil de fer s'efface d'un coup
+  [11.1, 21.0],  // étamines : « pop » bien visible
+  [12.0, END],   // éclair final
+];
+const warp = (() => {   // interpolation cubique monotone (pas d'à-coups de vitesse)
+  const x = WARP.map(p => p[0]), y = WARP.map(p => p[1]), n = x.length;
+  const d = x.slice(1).map((xi, i) => (y[i + 1] - y[i]) / (xi - x[i]));
+  const m = x.map((_, i) => i === 0 ? d[0] : d[Math.min(i, n - 2)]);
+  // pente de Fritsch-Carlson (moyenne harmonique pondérée)
+  for (let i = 1; i < n - 1; i++) {
+    const h0 = x[i] - x[i - 1], h1 = x[i + 1] - x[i];
+    m[i] = d[i - 1] * d[i] <= 0 ? 0 : (2 * h1 + h0 + h1 + 2 * h0) / ((2 * h1 + h0) / d[i - 1] + (h1 + 2 * h0) / d[i]);
+  }
+  return t => {
+    if (t <= 0) return 0;
+    if (t >= x[n - 1]) return y[n - 1] + (t - x[n - 1]) * d[n - 2];
+    let i = 0;
+    while (t > x[i + 1]) i++;
+    const h = x[i + 1] - x[i], s = (t - x[i]) / h, s2 = s * s, s3 = s2 * s;
+    return (2 * s3 - 3 * s2 + 1) * y[i] + (s3 - 2 * s2 + s) * h * m[i] + (-2 * s3 + 3 * s2) * y[i + 1] + (s3 - s2) * h * m[i + 1];
+  };
+})();
 const FOV = 32;                   // angle de vue vertical (degrés)
 const TARGET = [0, 2.3, 0];       // point que la caméra regarde (centré, sans journal)
 const STAGES = [
@@ -1270,14 +1303,14 @@ function resize() {
 function stageAt(t) { let k = 0; STAGES.forEach(([at], i) => { if (t >= at) k = i; }); return k; }
 function readoutText(vertices, t, paused) {
   const n = Math.floor(vertices).toString().replace(/\B(?=(\d{3})+(?!\d))/g, " ");
-  return `SOMMETS ${n} · T+${Math.min(t, END).toFixed(1).replace(".", ",")} S` + (paused ? " · EN PAUSE" : "");
+  return `SOMMETS ${n} · T+${Math.min(t, DURATION).toFixed(1).replace(".", ",")} S` + (paused ? " · EN PAUSE" : "");
 }
 
 let t = 0, clk = 0, paused = false, scrubbing = false, stage = -1, typeStart = 0, last = performance.now();
 const bPause = document.getElementById("bPause");
 function setPaused(p) { paused = p; bPause.textContent = p ? "LECTURE" : "PAUSE"; }
 const replay = () => { t = 0; stage = -1; setPaused(false); };
-const jump = d => { t = clamp(t + d, 0, END); };
+const jump = d => { t = clamp(t + d, 0, DURATION); };
 
 // gestes : 1 doigt tourne, 2 doigts zooment, la barre déplace dans le temps
 const ptrs = new Map();
@@ -1285,7 +1318,7 @@ let pinch = null;
 canvas.addEventListener("pointerdown", e => {
   canvas.setPointerCapture?.(e.pointerId);
   ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
-  if (ptrs.size === 1 && hud.hit(e.clientX, e.clientY)) { scrubbing = true; t = hud.progressAt(e.clientX) * END; }
+  if (ptrs.size === 1 && hud.hit(e.clientX, e.clientY)) { scrubbing = true; t = hud.progressAt(e.clientX) * DURATION; }
   if (ptrs.size === 2) {
     scrubbing = false;
     const [a, b] = [...ptrs.values()];
@@ -1302,7 +1335,7 @@ canvas.addEventListener("pointermove", e => {
     const d = Math.hypot(a.x - b.x, a.y - b.y);
     if (d > 0) orbit.distGoal = clamp(pinch.goal * pinch.d / d, orbit.dmin, orbit.dmax);
   } else if (scrubbing) {
-    t = hud.progressAt(e.clientX) * END;
+    t = hud.progressAt(e.clientX) * DURATION;
   } else if (ptrs.size === 1) {
     orbit.drag(dx, dy, view.h);
   }
@@ -1343,19 +1376,19 @@ canvas.addEventListener("webglcontextrestored", () => location.reload());
 function frame(nowMs) {
   const dt = Math.min((nowMs - last) / 1000, 0.05), now = nowMs / 1000;
   last = nowMs;
-  if (!(paused || scrubbing)) t = Math.min(t + dt, END + 60);
+  if (!(paused || scrubbing)) t = Math.min(t + dt, DURATION + 60);
   clk += dt;
   // texte de l'étape, tapé lettre par lettre
-  const s = stageAt(t);
+  const s = stageAt(warp(t));
   if (s !== stage) { stage = s; typeStart = now; }
   const [, label, count] = STAGES[s];
   const n = Math.floor((now - typeStart) / 0.024) * 2 + 2;
   const typing = n < label.length;
   const lines = STAGES.slice(0, s).map(x => x[1]).concat([typing ? label.slice(0, n) : label]);
-  const progress = clamp01(t / END);
+  const progress = clamp01(t / DURATION);
   hud.draw(lines, typing, count, readoutText(lily.vtotal * progress, t, paused), progress);
   orbit.update(dt);
-  lily.update(t, clk);
+  lily.update(warp(t), clk);
   lily.render(orbit.eye(), orbit.target);
   requestAnimationFrame(frame);
 }
