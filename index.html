@@ -1,0 +1,1379 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Lilies">
+<title>Lys compilé</title>
+<meta name="claude:search" content="Un lys oriental en 3D qui se construit sous les yeux en cinq étapes : nuage de points, tiges et feuilles, splines des tépales, pigments, étamines. On le fait tourner du doigt, on zoome en pinçant et on se déplace dans le temps avec une barre de progression. Fond nuit bleu profond, fil de fer lumineux et halo rose, rendu WebGL.">
+<style>
+  :root { color-scheme: dark; --fg: #e8eaf3; --muted: #7d849b; --petal: #f2a2c2; }
+  html, body { margin: 0; height: 100%; background: #010103; overflow: hidden; overscroll-behavior: none; }
+  body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+  #gl, #hud { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #gl { touch-action: none; }
+  #hud { pointer-events: none; }
+  #safe { position: fixed; visibility: hidden; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  #ctrl { position: fixed; display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
+          top: calc(env(safe-area-inset-top) + 24px); right: calc(env(safe-area-inset-right) + 26px); }
+  #ctrl button { font: 500 12px/1 Menlo, ui-monospace, "SF Mono", monospace; letter-spacing: .14em; color: var(--fg);
+          background: rgba(10, 12, 24, .55); border: 1px solid rgba(232, 234, 243, .22); border-radius: 22px;
+          min-width: 44px; min-height: 40px; padding: 0 16px; cursor: pointer; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+  #ctrl button:active { background: rgba(242, 162, 194, .25); }
+  #ctrl button:focus-visible { outline: 2px solid var(--petal); outline-offset: 2px; }
+  #ctrl .row { display: flex; gap: 8px; }
+  #msg { position: fixed; inset: 0; display: grid; place-items: center; color: var(--fg); padding: 32px; text-align: center;
+         font: 16px/1.5 Georgia, serif; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="hud"></canvas>
+<div id="safe"></div>
+<div id="ctrl">
+  <button id="bPause" type="button">PAUSE</button>
+  <button id="bReplay" type="button">REJOUER</button>
+  <div class="row"><button id="bBack" type="button">−1 S</button><button id="bFwd" type="button">+1 S</button></div>
+  <button id="bFull" type="button">PLEIN ÉCRAN</button>
+</div>
+<div id="msg">Le lys se prépare…</div>
+
+<script>
+{
+/* =============================================================================
+   LYS COMPILÉ — version web (WebGL 2), portée depuis lys_compile_2.0.py
+   Un lys oriental en 3D qui se « compile » en cinq étapes :
+   nuage de points, tiges et feuilles, splines des tépales, pigments, étamines.
+
+   Gestes :  1 doigt = tourner · 2 doigts = zoomer · barre du bas = se déplacer
+   Clavier : ESPACE pause · ← / → ± 1 s · R rejouer
+   ============================================================================= */
+
+// 1. Réglages -----------------------------------------------------------------
+const END = 22.6;                 // durée de la compilation (secondes)
+const FOV = 32;                   // angle de vue vertical (degrés)
+const TARGET = [0, 2.3, 0];       // point que la caméra regarde (centré, sans journal)
+const STAGES = [
+  [0.0,  "ÉTAPE 00 // NUAGE DE POINTS",             "00/04"],
+  [2.2,  "ÉTAPE 01 // TIGES & FEUILLES LANCÉOLÉES", "01/04"],
+  [7.8,  "ÉTAPE 02 // SPLINES DES TÉPALES",         "02/04"],
+  [13.4, "ÉTAPE 03 // PIGMENTS & PAPILLES",         "03/04"],
+  [18.2, "ÉTAPE 04 // ÉTAMINES & STIGMATE TRILOBÉ", "04/04"],
+  [END,  "COMPILÉ // LILIES",                       "04/04"],
+];
+
+// 2. Petits outils --------------------------------------------------------------
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const clamp01 = x => clamp(x, 0, 1);
+const ramp = (t, a, b) => clamp01((t - a) / (b - a));
+const lerp = (a, b, k) => a + (b - a) * k;
+const easeIO = x => x < 0.5 ? 4 * x ** 3 : 1 - (-2 * x + 2) ** 3 / 2;
+const easeOut = x => 1 - (1 - x) ** 3;
+const easeBack = x => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * (x - 1) ** 3 + c1 * (x - 1) ** 2; };
+
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = a => Math.hypot(a[0], a[1], a[2]);
+const unit = a => mul(a, 1 / norm(a));
+const vlerp = (a, b, k) => add(a, mul(sub(b, a), k));
+const linspace = (a, b, n) => Array.from({ length: n }, (_, i) => n === 1 ? a : a + (b - a) * i / (n - 1));
+
+function lin(c) {   // '#rrggbb' -> couleur linéaire
+  return [1, 3, 5].map(i => {
+    const x = parseInt(c.slice(i, i + 2), 16) / 255;
+    return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+  });
+}
+
+function mulberry32(a) {
+  return () => {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const rnd = mulberry32(20261029);   // graine fixe : la plante est la même à chaque ouverture
+
+// Matrices 4×4 rangées par lignes (comme numpy) ; gl() les transpose pour le GPU.
+const I4 = () => [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+function mmul(a, b) {
+  const o = new Array(16).fill(0);
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) {
+    let s = 0;
+    for (let k = 0; k < 4; k++) s += a[r * 4 + k] * b[k * 4 + c];
+    o[r * 4 + c] = s;
+  }
+  return o;
+}
+function perspective(fov, aspect, near, far) {
+  const f = 1 / Math.tan(fov * Math.PI / 360), m = new Array(16).fill(0);
+  m[0] = f / aspect; m[5] = f; m[10] = (far + near) / (near - far); m[11] = 2 * far * near / (near - far); m[14] = -1;
+  return m;
+}
+function lookAt(eye, target) {
+  const f = unit(sub(target, eye)), s = unit(cross(f, [0, 1, 0])), u = cross(s, f);
+  return [s[0], s[1], s[2], -dot(s, eye), u[0], u[1], u[2], -dot(u, eye), -f[0], -f[1], -f[2], dot(f, eye), 0, 0, 0, 1];
+}
+function rotY(a) { const c = Math.cos(a), s = Math.sin(a); return [c,0,s,0, 0,1,0,0, -s,0,c,0, 0,0,0,1]; }
+function translate(p) { return [1,0,0,p[0], 0,1,0,p[1], 0,0,1,p[2], 0,0,0,1]; }
+function scale(sx, sy = sx, sz = sx) { return [sx,0,0,0, 0,sy,0,0, 0,0,sz,0, 0,0,0,1]; }
+function basisYTo(d) {   // rotation qui envoie l'axe Y sur d
+  const y = unit(d), ref = Math.abs(y[0]) < 0.9 ? [1, 0, 0] : [0, 0, 1];
+  const x = unit(cross(y, ref)), z = cross(x, y);
+  return [x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, 0, 0, 0, 1];
+}
+function perpBasis(a) {
+  const ref = Math.abs(a[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+  const b1 = unit(cross(a, ref));
+  return [b1, unit(cross(a, b1))];
+}
+const gl4 = m => { const o = new Float32Array(16); for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) o[c * 4 + r] = m[r * 4 + c]; return o; };
+const gl3 = m => { const o = new Float32Array(9); for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o[c * 3 + r] = m[r * 3 + c]; return o; };
+const I3 = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+
+// 3. Shaders (GLSL ES 3.00) -----------------------------------------------------------
+const H = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
+const VS_LINE = H + `
+uniform mat4 uProj; uniform mat4 uView; uniform mat4 uModel;
+in vec3 in_pos; in float in_u; out float vU;
+void main() { vU = in_u; gl_Position = uProj * uView * uModel * vec4(in_pos, 1.0); }`;
+const FS_LINE = H + `
+uniform float uDraw; uniform float uOpacity; uniform vec3 uColor; uniform vec3 uHead;
+in float vU; out vec4 fragColor;
+void main() {
+  if (vU > uDraw + 0.0001) discard;
+  float h = (1.0 - smoothstep(0.0, 0.1, uDraw - vU)) * step(uDraw, 0.999);
+  fragColor = vec4(mix(uColor, uHead, h) * uOpacity * (0.65 + 0.35 * h), 1.0);
+}`;
+const VS_POINT = H + `
+uniform mat4 uProj; uniform mat4 uView; uniform mat4 uModel;
+uniform float uDraw; uniform float uSize; uniform float uScale;
+in vec3 in_pos; in float in_u; out float vOn;
+void main() {
+  vOn = step(in_u, uDraw);
+  vec4 mv = uView * uModel * vec4(in_pos, 1.0);
+  gl_Position = uProj * mv;
+  gl_PointSize = max(uSize * uScale / -mv.z * vOn, 0.0);
+}`;
+const FS_POINT = H + `
+uniform vec3 uColor; uniform float uOpacity; uniform float uPow;
+in float vOn; out vec4 fragColor;
+void main() {
+  float d = length(gl_PointCoord - 0.5);
+  float a = pow(smoothstep(0.5, 0.0, d), uPow);
+  fragColor = vec4(uColor * a * uOpacity * vOn, 1.0);
+}`;
+const VS_SURF = H + `
+uniform mat4 uProj; uniform mat4 uView; uniform mat4 uModel; uniform float uZOff;
+in vec3 in_pos; in vec3 in_nrm; in vec2 in_uv;
+out vec2 vUv; out vec3 vN; out vec3 vW;
+void main() {
+  vUv = in_uv;
+  vec4 w = uModel * vec4(in_pos, 1.0);
+  vW = w.xyz;
+  vN = mat3(uModel) * in_nrm;
+  gl_Position = uProj * uView * w;
+  gl_Position.z += uZOff * gl_Position.w;
+}`;
+const FS_SURF = H + `
+uniform sampler2D uMap; uniform float uReveal; uniform vec3 uEdge; uniform vec3 uLight; uniform vec3 uCam;
+uniform vec3 uSSS; uniform float uSSSAmt; uniform vec3 uRimCol; uniform float uRim;
+in vec2 vUv; in vec3 vN; in vec3 vW; out vec4 fragColor;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float noise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+void main() {
+  float n = noise(vUv * vec2(9.0, 14.0));
+  float d = (uReveal * 1.25 - 0.12 - n * 0.13) - vUv.y;
+  if (d < 0.0) discard;
+  vec3 base = pow(texture(uMap, vUv).rgb, vec3(2.2));
+  vec3 N = normalize(vN);
+  if (!gl_FrontFacing) N = -N;
+  vec3 V = normalize(uCam - vW);
+  vec3 L = normalize(uLight);
+  float diff = max(dot(N, L), 0.0) * 0.58 + 0.36;
+  float back = max(dot(-N, L), 0.0);
+  float rim = pow(1.0 - abs(dot(N, V)), 3.0);
+  vec3 col = base * diff + base * uSSS * back * uSSSAmt + uRimCol * rim * uRim;
+  float edge = (1.0 - smoothstep(0.0, 0.06, d)) * step(uReveal, 0.999);
+  col = mix(col, uEdge, edge * 0.9);
+  fragColor = vec4(col, 1.0);
+}`;
+const FS_STEM = H + `
+uniform vec3 uCore; uniform vec3 uEdge; uniform vec3 uCam;
+in vec2 vUv; in vec3 vN; in vec3 vW; out vec4 fragColor;
+void main() {
+  vec3 N = normalize(vN);
+  vec3 V = normalize(uCam - vW);
+  float f = pow(1.0 - abs(dot(N, V)), 1.5);
+  float stripe = smoothstep(0.9, 1.0, abs(sin(vUv.y * 3.14159 * 4.0)));
+  fragColor = vec4(mix(uCore, uEdge, f) + uEdge * stripe * 0.45, 1.0);
+}`;
+const VS_LIT = H + `
+uniform mat4 uProj; uniform mat4 uView; uniform mat4 uModel; uniform mat4 uLocal; uniform mat3 uLocalN;
+in vec3 in_pos; in vec3 in_nrm; out vec3 vN;
+void main() {
+  vN = mat3(uModel) * (uLocalN * in_nrm);
+  gl_Position = uProj * uView * uModel * uLocal * vec4(in_pos, 1.0);
+}`;
+const FS_LIT = H + `
+uniform vec3 uColor; uniform vec3 uEmissive; uniform vec3 uLight;
+in vec3 vN; out vec4 fragColor;
+void main() {
+  vec3 N = normalize(vN);
+  vec3 sky = vec3(0.74, 0.80, 1.0), ground = vec3(0.003, 0.010, 0.004);
+  vec3 amb = mix(ground, sky, N.y * 0.5 + 0.5) * 0.35;
+  float dif = max(dot(N, normalize(uLight)), 0.0) * 0.7;
+  fragColor = vec4(uColor * (amb + dif) + uEmissive, 1.0);
+}`;
+const VS_PART = H + `
+uniform mat4 uProj; uniform mat4 uView; uniform float uTime; uniform float uT; uniform float uScale;
+in vec3 in_pos; in float in_seed; in float in_size; in vec3 in_col;
+out float vA; out vec3 vC;
+void main() {
+  vec3 p = in_pos;
+  p.x += sin(uTime * 0.3 + in_seed * 6.28) * 0.08;
+  p.y += sin(uTime * 0.22 + in_seed * 12.0) * 0.12;
+  p.z += cos(uTime * 0.25 + in_seed * 9.0) * 0.08;
+  vec4 mv = uView * vec4(p, 1.0);
+  gl_Position = uProj * mv;
+  float tw = 0.6 + 0.4 * sin(uTime * 1.7 + in_seed * 40.0);
+  gl_PointSize = in_size * uScale / -mv.z * tw;
+  vA = clamp((uT - in_seed * 1.4) * 2.0, 0.0, 1.0) * 1.15;
+  vC = in_col;
+}`;
+const FS_PART = H + `
+in float vA; in vec3 vC; out vec4 fragColor;
+void main() {
+  float a = smoothstep(0.5, 0.0, length(gl_PointCoord - 0.5));
+  a *= a;
+  fragColor = vec4(vC * a * vA * a * vA, 1.0);
+}`;
+const VS_QUAD = H + `
+in vec2 in_pos; out vec2 vUv;
+void main() { vUv = in_pos * 0.5 + 0.5; gl_Position = vec4(in_pos, 0.0, 1.0); }`;
+const FS_HIGH = H + `
+uniform sampler2D uTex; in vec2 vUv; out vec4 fragColor;
+void main() {
+  vec3 c = texture(uTex, vUv).rgb;
+  float l = dot(c, vec3(0.299, 0.587, 0.114));
+  fragColor = vec4(c * smoothstep(0.9, 0.91, l), 1.0);
+}`;
+const FS_BLUR = H + `
+uniform sampler2D uTex; uniform vec2 uInvSize; uniform vec2 uDir; uniform int uRadius;
+in vec2 vUv; out vec4 fragColor;
+float gauss(float x, float s) { return 0.39894 * exp(-0.5 * x * x / (s * s)) / s; }
+void main() {
+  float s = float(uRadius);
+  float w = gauss(0.0, s);
+  vec3 sum = texture(uTex, vUv).rgb * w;
+  float ws = w;
+  for (int i = 1; i < 16; i++) {
+    if (i >= uRadius) break;
+    w = gauss(float(i), s);
+    vec2 o = uDir * uInvSize * float(i);
+    sum += (texture(uTex, vUv + o).rgb + texture(uTex, vUv - o).rgb) * w;
+    ws += 2.0 * w;
+  }
+  fragColor = vec4(sum / ws, 1.0);
+}`;
+const FS_COMP = H + `
+uniform sampler2D uScene; uniform sampler2D uB0; uniform sampler2D uB1; uniform sampler2D uB2;
+uniform sampler2D uB3; uniform sampler2D uB4; uniform float uStrength;
+in vec2 vUv; out vec4 fragColor;
+vec3 encode(vec3 c) {
+  c = clamp(c, 0.0, 1.0);
+  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+}
+void main() {
+  vec3 c = texture(uScene, vUv).rgb;
+  vec3 b = 0.664 * texture(uB0, vUv).rgb + 0.632 * texture(uB1, vUv).rgb + 0.600 * texture(uB2, vUv).rgb
+         + 0.568 * texture(uB3, vUv).rgb + 0.536 * texture(uB4, vUv).rgb;
+  c += b * uStrength * (3.0 * uStrength);
+  c = encode(c);
+  vec2 q = vec2(vUv.x, 1.0 - vUv.y);
+  float g = length((q - vec2(0.5, 0.4)) / vec2(0.6, 0.45));
+  c = mix(c, vec3(46.0, 60.0, 140.0) / 255.0, 0.14 * max(0.0, 1.0 - g / 0.7));
+  float v = length((q - 0.5) / vec2(1.2, 0.9));
+  c = mix(c, vec3(1.0, 2.0, 5.0) / 255.0, 0.8 * clamp((v - 0.55) / 0.45, 0.0, 1.0));
+  fragColor = vec4(c, 1.0);
+}`;
+
+// 4. Contexte WebGL ---------------------------------------------------------------
+const canvas = document.getElementById("gl");
+const msg = document.getElementById("msg");
+const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, depth: false, powerPreference: "high-performance", preserveDrawingBuffer: false });
+if (!gl) { msg.textContent = "Ce navigateur ne gère pas WebGL 2. Sur iPad, mets à jour iPadOS (15 ou plus) et ouvre la page dans Safari."; throw new Error("no webgl2"); }
+const HALF = !!(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float"));
+const ANISO = gl.getExtension("EXT_texture_filter_anisotropic");
+const POINT_MAX = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1];
+
+function shader(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) + "\n" + src);
+  return s;
+}
+function program(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, shader(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, shader(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const uni = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const info = gl.getActiveUniform(p, i);
+    uni[info.name] = { loc: gl.getUniformLocation(p, info.name), type: info.type };
+  }
+  return { p, uni };
+}
+function setU(prog, name, v) {   // uniforme absent ou inutilisé : on ignore
+  const u = prog.uni[name];
+  if (!u) return;
+  switch (u.type) {
+    case gl.FLOAT: gl.uniform1f(u.loc, v); break;
+    case gl.FLOAT_VEC2: gl.uniform2fv(u.loc, v); break;
+    case gl.FLOAT_VEC3: gl.uniform3fv(u.loc, v); break;
+    case gl.FLOAT_VEC4: gl.uniform4fv(u.loc, v); break;
+    case gl.FLOAT_MAT3: gl.uniformMatrix3fv(u.loc, false, v); break;
+    case gl.FLOAT_MAT4: gl.uniformMatrix4fv(u.loc, false, v); break;
+    default: gl.uniform1i(u.loc, v);
+  }
+}
+function buf(arr, target = gl.ARRAY_BUFFER, usage = gl.STATIC_DRAW) {
+  const b = gl.createBuffer();
+  gl.bindBuffer(target, b);
+  gl.bufferData(target, arr, usage);
+  return b;
+}
+const fbuf = a => buf(a instanceof Float32Array ? a : new Float32Array(a.flat ? a.flat() : a));
+const ibuf = a => buf(a instanceof Uint32Array ? a : new Uint32Array(a), gl.ELEMENT_ARRAY_BUFFER);
+function vao(prog, content, ibo = null) {
+  const v = gl.createVertexArray();
+  gl.bindVertexArray(v);
+  for (const [b, size, name] of content) {
+    const loc = gl.getAttribLocation(prog.p, name);
+    if (loc < 0) continue;
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+  }
+  if (ibo) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+  gl.bindVertexArray(null);
+  return v;
+}
+
+// 5. Géométrie ---------------------------------------------------------------------
+class Curve {   // spline de Catmull-Rom parcourue à vitesse constante (u de 0 à 1)
+  constructor(points, density = 60) {
+    const P = [sub(mul(points[0], 2), points[1]), ...points, sub(mul(points.at(-1), 2), points.at(-2))];
+    const pts = [];
+    for (let i = 0; i < P.length - 3; i++) {
+      const [p0, p1, p2, p3] = P.slice(i, i + 4);
+      for (let k = 0; k < density; k++) {
+        const s = k / density, s2 = s * s, s3 = s2 * s;
+        pts.push([0, 1, 2].map(c => 0.5 * (2 * p1[c] + (p2[c] - p0[c]) * s
+          + (2 * p0[c] - 5 * p1[c] + 4 * p2[c] - p3[c]) * s2 + (3 * p1[c] - p0[c] - 3 * p2[c] + p3[c]) * s3)));
+      }
+    }
+    pts.push(P.at(-2).slice());
+    this.pts = pts;
+    const L = [0];
+    for (let i = 1; i < pts.length; i++) L.push(L[i - 1] + norm(sub(pts[i], pts[i - 1])));
+    this.s = L.map(x => x / L.at(-1));
+  }
+  point(u) {
+    u = clamp01(u);
+    const s = this.s;
+    let lo = 0, hi = s.length - 1;
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (s[m] <= u) lo = m; else hi = m; }
+    const k = s[hi] > s[lo] ? (u - s[lo]) / (s[hi] - s[lo]) : 0;
+    return vlerp(this.pts[lo], this.pts[hi], clamp01(k));
+  }
+}
+
+function pedicelCurve(start, end, axis) {
+  return new Curve([start, vlerp(add(start, [0, 0.18, 0]), end, 0.25), sub(end, mul(axis, 0.18)), end]);
+}
+
+function tubeMesh(curve, radius, segs, radial) {
+  const u = linspace(0, 1, segs + 1), P = u.map(x => curve.point(x)), n1 = segs + 1;
+  const T = P.map((_, i) => unit(i === 0 ? sub(P[1], P[0]) : i === segs ? sub(P[i], P[i - 1]) : mul(sub(P[i + 1], P[i - 1]), 0.5)));
+  const ref = Math.abs(T[0][0]) < 0.9 ? [1, 0, 0] : [0, 0, 1];
+  let n = unit(cross(T[0], ref));
+  const Ns = [], Bs = [];
+  for (let i = 0; i < n1; i++) {
+    n = unit(sub(n, mul(T[i], dot(n, T[i]))));
+    Ns.push(n); Bs.push(cross(T[i], n));
+  }
+  const nv = n1 * (radial + 1);
+  const pos = new Float32Array(nv * 3), nrm = new Float32Array(nv * 3), uv = new Float32Array(nv * 2);
+  for (let i = 0; i < n1; i++) for (let k = 0; k <= radial; k++) {
+    const a = 2 * Math.PI * k / radial, c = Math.cos(a), s = Math.sin(a), j = i * (radial + 1) + k;
+    for (let d = 0; d < 3; d++) {
+      const dir = c * Ns[i][d] + s * Bs[i][d];
+      nrm[j * 3 + d] = dir; pos[j * 3 + d] = P[i][d] + radius * dir;
+    }
+    uv[j * 2] = k / radial; uv[j * 2 + 1] = u[i];
+  }
+  const idx = [];
+  for (let i = 0; i < segs; i++) for (let k = 0; k < radial; k++) {
+    const a0 = i * (radial + 1) + k, b0 = a0 + radial + 1;
+    idx.push(a0, b0, a0 + 1, b0, b0 + 1, a0 + 1);
+  }
+  return { pos, nrm, uv, idx: new Uint32Array(idx), nv };
+}
+
+function sphereMesh(ws = 14, hs = 10) {
+  const n = [], idx = [];
+  for (let i = 0; i <= hs; i++) for (let j = 0; j <= ws; j++) {
+    const th = Math.PI * i / hs, ph = 2 * Math.PI * j / ws;
+    n.push(Math.sin(th) * Math.cos(ph), Math.cos(th), Math.sin(th) * Math.sin(ph));
+  }
+  for (let i = 0; i < hs; i++) for (let j = 0; j < ws; j++) {
+    const a = i * (ws + 1) + j, b = a + ws + 1;
+    idx.push(a, b, a + 1, b, b + 1, a + 1);
+  }
+  return { n: new Float32Array(n), idx: new Uint32Array(idx) };
+}
+
+function vertexNormals(P, tris) {   // normales lissées
+  const N = new Float64Array(P.length);
+  for (let t = 0; t < tris.length; t += 3) {
+    const a = tris[t] * 3, b = tris[t + 1] * 3, c = tris[t + 2] * 3;
+    const e1 = [P[b] - P[a], P[b + 1] - P[a + 1], P[b + 2] - P[a + 2]];
+    const e2 = [P[c] - P[a], P[c + 1] - P[a + 1], P[c + 2] - P[a + 2]];
+    const f = cross(e1, e2);
+    for (const v of [a, b, c]) { N[v] += f[0]; N[v + 1] += f[1]; N[v + 2] += f[2]; }
+  }
+  const out = new Float32Array(P.length);
+  for (let v = 0; v < P.length; v += 3) {
+    const l = Math.hypot(N[v], N[v + 1], N[v + 2]);
+    if (l > 1e-12) { out[v] = N[v] / l; out[v + 1] = N[v + 1] / l; out[v + 2] = N[v + 2] / l; }
+    else out[v + 1] = 1;
+  }
+  return out;
+}
+
+class Grid {   // surface paramétrique : u du pied à la pointe, v d'un bord à l'autre
+  constructor(lily, Nu, Nv) {
+    this.Nu = Nu; this.Nv = Nv;
+    const n = (Nu + 1) * (Nv + 1);
+    lily.vtotal += n;
+    this.n = n;
+    this.u = linspace(0, 1, Nu + 1);
+    this.v = linspace(0, 1, Nv + 1);
+    const uv = new Float32Array(n * 2), au = new Float32Array(n);
+    for (let i = 0; i <= Nu; i++) for (let j = 0; j <= Nv; j++) {
+      const k = i * (Nv + 1) + j;
+      uv[k * 2] = this.v[j]; uv[k * 2 + 1] = this.u[i]; au[k] = this.u[i];
+    }
+    const A = [], B = [];
+    for (let i = 0; i < Nu; i++) for (let j = 0; j < Nv; j++) {
+      const a = i * (Nv + 1) + j, b = a + Nv + 1, d = a + 1, c = b + 1;
+      A.push(a, b, d); B.push(b, c, d);
+    }
+    this.tris = new Uint32Array([...A, ...B]);
+    this.vbo = buf(new Float32Array(n * 3), gl.ARRAY_BUFFER, gl.DYNAMIC_DRAW);
+    this.nbo = buf(new Float32Array(n * 3), gl.ARRAY_BUFFER, gl.DYNAMIC_DRAW);
+    this.uvbo = fbuf(uv);
+    this.aubo = fbuf(au);
+    this.ibo = ibuf(this.tris);
+  }
+  fill(P) {   // P : Float64Array (n*3)
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(P));
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.nbo);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, vertexNormals(P, this.tris));
+  }
+  wireIdx(su, sv) {
+    const { Nu, Nv } = this, idx = [];
+    for (let j = 0; j <= Nv; j += sv) for (let i = 0; i < Nu; i++) idx.push(i * (Nv + 1) + j, (i + 1) * (Nv + 1) + j);
+    for (let i = su; i <= Nu; i += su) for (let j = 0; j < Nv; j++) idx.push(i * (Nv + 1) + j, i * (Nv + 1) + j + 1);
+    return idx;
+  }
+  nodeIdx(step) {
+    const { Nu, Nv } = this, idx = [];
+    for (let i = step; i <= Nu; i += step) idx.push(i * (Nv + 1), i * (Nv + 1) + Nv);
+    idx.push(Nu * (Nv + 1) + (Nv >> 1));
+    return idx;
+  }
+}
+
+// 6. Textures peintes pixel par pixel ------------------------------------------------
+function makeImg(W, H, fn) {   // fn(X, Y) -> [r,g,b] ; X, Y = centre du pixel
+  const img = new Float32Array(W * H * 3);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const c = fn(x + 0.5, y + 0.5), k = (y * W + x) * 3;
+    img[k] = c[0]; img[k + 1] = c[1]; img[k + 2] = c[2];
+  }
+  return { img, W, H };
+}
+function over(T, color, aFn) {   // peint color avec l'opacité aFn(X, Y)
+  const { img, W, H } = T;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const a = aFn(x + 0.5, y + 0.5);
+    if (a <= 0) continue;
+    const k = (y * W + x) * 3;
+    for (let c = 0; c < 3; c++) img[k + c] = img[k + c] * (1 - a) + color[c] * a;
+  }
+}
+function interp(x, xs, ys) {
+  if (x <= xs[0]) return ys[0];
+  for (let i = 1; i < xs.length; i++) if (x <= xs[i]) return ys[i - 1] + (ys[i] - ys[i - 1]) * (x - xs[i - 1]) / (xs[i] - xs[i - 1]);
+  return ys.at(-1);
+}
+function ellipse(T, cx, cy, rx, ry, color, alpha) {
+  const { img, W, H } = T;
+  const x0 = Math.max(Math.floor(cx - rx - 2), 0), x1 = Math.min(Math.floor(cx + rx + 3), W);
+  const y0 = Math.max(Math.floor(cy - ry - 2), 0), y1 = Math.min(Math.floor(cy + ry + 3), H);
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+    const d = Math.hypot((x + 0.5 - cx) / rx, (y + 0.5 - cy) / ry);
+    const a = clamp01((1 - d) * Math.min(rx, ry) + 0.5) * alpha;
+    if (a <= 0) continue;
+    const k = (y * W + x) * 3;
+    for (let c = 0; c < 3; c++) img[k + c] = img[k + c] * (1 - a) + color[c] * a;
+  }
+}
+
+function tepalTexture(seed, inner) {   // ligne 0 = pointe du tépale, dernière ligne = pied
+  const W = 256, Hh = 512, r = mulberry32(seed);
+  const T = makeImg(W, Hh, () => [255, 250, 251]);
+  over(T, [246, 176, 204], X => { const xn = X / W; return 0.6 * clamp01(1 - Math.min(xn, 1 - xn) / 0.16); });
+  const sy = inner ? 2.2 : 1.95;
+  const stops = [[0, [150, 8, 58, 1]], [0.3, [205, 40, 102, 0.95]], [0.62, [236, 112, 160, 0.55]], [1, [255, 214, 230, 0]]];
+  const sp = stops.map(s => s[0]), pm = stops.map(([, c]) => [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]]);
+  const { img } = T;
+  for (let y = 0; y < Hh; y++) for (let x = 0; x < W; x++) {
+    const X = x + 0.5, Y = y + 0.5;
+    const d = Math.hypot(X - W / 2, (Y - (Hh + 30)) / sy) / 150;
+    const a = interp(d, sp, pm.map(c => c[3])), k = (y * W + x) * 3;
+    for (let c = 0; c < 3; c++) img[k + c] = img[k + c] * (1 - a) + interp(d, sp, pm.map(q => q[c]));
+  }
+  for (let k = 0; k < 5; k++) {   // nervure médiane
+    const w = 4 + k * 6;
+    over(T, [165, 14, 66], (X, Y) => (Math.abs(X - W / 2) < w / 2 && Y > Hh * 0.25) ? 0.2 * clamp01((Y - Hh * 0.25) / (Hh * 0.75)) : 0);
+  }
+  for (let i = 0; i < 190; i++) {   // taches et papilles
+    const along = 0.06 + r() ** 1.25 * 0.62;
+    const y = Hh - along * Hh;
+    const spread = (0.08 + 0.34 * Math.sin(Math.PI * Math.min(1, along / 0.75))) * W;
+    const x = W / 2 + (r() * 2 - 1) * spread * (0.35 + 0.65 * r());
+    const rad = (1.2 + r() * 3.4) * (1.15 - along * 0.6);
+    const col = [96 + r() * 40, 4 + r() * 10, 30 + r() * 20];
+    ellipse(T, x, y, rad * 0.8, rad, col, 0.75 + r() * 0.25);
+    if (r() < 0.28) ellipse(T, x - rad * 0.25, y - rad * 0.3, rad * 0.35, rad * 0.35, [255, 215, 232], 0.55);
+  }
+  over(T, [190, 222, 92], (X, Y) => (Math.abs(X - W / 2) < 3 && Y > Hh * 0.78) ? 0.9 * clamp01((Y - Hh * 0.78) / (Hh * 0.22)) : 0);
+  return T;
+}
+function leafTexture() {
+  const W = 128, Hh = 256, st = [[0x17, 0x4A, 0x18], [0x2B, 0x75, 0x24], [0x4B, 0x96, 0x32]];
+  const T = makeImg(W, Hh, (X, Y) => { const t = 1 - Y / Hh; return [0, 1, 2].map(c => interp(t, [0, 0.5, 1], st.map(s => s[c]))); });
+  over(T, [150, 215, 95], X => { const xn = X / W; return 0.35 * clamp01(1 - Math.min(xn, 1 - xn) / 0.22); });
+  for (const k of [-4, -3, -2, -1, 1, 2, 3, 4]) over(T, [150, 222, 110], X => 0.22 * clamp01(1 - Math.abs(X - (W / 2 + k * W * 0.1))));
+  over(T, [188, 240, 140], X => 0.8 * clamp01(1.75 - Math.abs(X - W / 2)));
+  return T;
+}
+function budTexture() {
+  const W = 128, Hh = 256, pos = [0, 0.45, 0.75, 0.9, 1];
+  const cols = [[0x2F, 0x6A, 0x22], [0x6F, 0xA8, 0x3C], [0xC9, 0xC4, 0x7A], [0xE7, 0xA3, 0xBF], [0xF2, 0xB8, 0xCF]];
+  const T = makeImg(W, Hh, (X, Y) => { const t = 1 - Y / Hh; return [0, 1, 2].map(c => interp(t, pos, cols.map(s => s[c]))); });
+  for (const x of [0, W / 3, 2 * W / 3, W]) {
+    over(T, [28, 66, 20], X => Math.abs(X - x) < 2 ? 0.5 : 0);
+    over(T, [220, 255, 190], X => (X > x + 3 && X < x + 6) ? 0.18 : 0);
+  }
+  return T;
+}
+function makeTexture(T) {
+  const { img, W, H: Hh } = T, data = new Uint8Array(W * Hh * 3);
+  for (let y = 0; y < Hh; y++) {   // retournée : la première ligne envoyée (v = 0) est le pied
+    const src = (Hh - 1 - y) * W * 3, dst = y * W * 3;
+    for (let i = 0; i < W * 3; i++) data[dst + i] = clamp(Math.round(img[src + i] - 0.5), 0, 255);
+  }
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB8, W, Hh, 0, gl.RGB, gl.UNSIGNED_BYTE, data);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  if (ANISO) gl.texParameterf(gl.TEXTURE_2D, ANISO.TEXTURE_MAX_ANISOTROPY_EXT, 4);
+  return tex;
+}
+
+// 7. Objets à dessiner ---------------------------------------------------------------
+class Draw {
+  constructor(prog, v, mode, count, indexed, tex = null, u = {}) {
+    Object.assign(this, { prog, vao: v, mode, count, indexed, tex, u });
+    this.visible = false;
+  }
+  render() {
+    if (!this.visible || this.count === 0) return;
+    gl.useProgram(this.prog.p);
+    for (const k in this.u) setU(this.prog, k, this.u[k]);
+    if (this.tex) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.tex); setU(this.prog, "uMap", 0); }
+    gl.bindVertexArray(this.vao);
+    if (this.indexed) gl.drawElements(this.mode, this.count, gl.UNSIGNED_INT, 0);
+    else gl.drawArrays(this.mode, 0, this.count);
+  }
+}
+
+class Tube {   // tube qui « pousse » le long d'une courbe, avec trait guide et étincelle
+  constructor(lily, curve, radius, segs, radial, prog, uniforms, guide = false, spark = false) {
+    const m = tubeMesh(curve, radius, segs, radial);
+    lily.vtotal += m.nv;
+    const v = vao(prog, [[fbuf(m.pos), 3, "in_pos"], [fbuf(m.nrm), 3, "in_nrm"], [fbuf(m.uv), 2, "in_uv"]], ibuf(m.idx));
+    this.mesh = new Draw(prog, v, gl.TRIANGLES, 0, true, null, { ...uniforms });
+    lily.opaque.push(this.mesh);
+    this.curve = curve; this.segs = segs; this.perSeg = radial * 6;
+    this.delay = 0; this.guide = this.spark = null;
+    if (guide) {
+      const n = 161, us = linspace(0, 1, n);
+      this.guide = lily.lines(fbuf(us.map(x => curve.point(x))), fbuf(us), null, n, [1, 1, 1], [1, 1, 1], gl.LINE_STRIP);
+    }
+    if (spark) {
+      this.sparkBuf = buf(new Float32Array(3), gl.ARRAY_BUFFER, gl.DYNAMIC_DRAW);
+      this.spark = lily.points(this.sparkBuf, fbuf([0]), null, 1, [1.6, 2.0, 1.5], 16.0, 1.0, 4.0);
+      this.spark.u.uDraw = 1.0;
+    }
+  }
+  grow(g) {
+    this.mesh.visible = g > 0.001;
+    this.mesh.count = Math.ceil(g * this.segs) * this.perSeg;
+  }
+  showGuide(g, a) {
+    this.guide.visible = g > 0.001 && a > 0.01;
+    this.guide.u.uDraw = g; this.guide.u.uOpacity = a;
+  }
+  showSpark(g) {
+    this.spark.visible = 0.002 < g && g < 0.995;
+    if (this.spark.visible) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.sparkBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(this.curve.point(g)));
+    }
+  }
+}
+
+// 8. La plante -----------------------------------------------------------------------
+class Lily {
+  constructor() {
+    this.vtotal = 0;
+    this.opaque = []; this.additive = [];
+    this.model = I4();
+    this.bloomStrength = 0.36;
+    this.programs();
+    this.tex = {
+      outer: makeTexture(tepalTexture(11, false)),
+      inner: makeTexture(tepalTexture(29, true)),
+      leaf: makeTexture(leafTexture()),
+      bud: makeTexture(budTexture()),
+    };
+    const sph = sphereMesh();
+    this.sphereVao = vao(this.pLit, [[fbuf(sph.n), 3, "in_pos"], [fbuf(sph.n), 3, "in_nrm"]], ibuf(sph.idx));
+    this.sphereCount = sph.idx.length;
+    this.build();
+  }
+
+  lines(posBuf, uBuf, idx, count, color, head, mode = gl.LINES) {
+    const v = vao(this.pLine, [[posBuf, 3, "in_pos"], [uBuf, 1, "in_u"]], idx ? ibuf(idx) : null);
+    const d = new Draw(this.pLine, v, mode, idx ? idx.length : count, !!idx, null,
+      { uDraw: 0, uOpacity: 1, uColor: typeof color === "string" ? lin(color) : color, uHead: typeof head === "string" ? lin(head) : head });
+    this.additive.push(d);
+    return d;
+  }
+  points(posBuf, uBuf, idx, count, color, size, opacity = 1.0, power = 2.0) {
+    const v = vao(this.pPoint, [[posBuf, 3, "in_pos"], [uBuf, 1, "in_u"]], idx ? ibuf(idx) : null);
+    const d = new Draw(this.pPoint, v, gl.POINTS, idx ? idx.length : count, !!idx, null,
+      { uDraw: 0, uOpacity: opacity, uSize: size, uColor: typeof color === "string" ? lin(color) : color, uPow: power });
+    this.additive.push(d);
+    return d;
+  }
+  surface(G, tex, opts) {
+    const v = vao(this.pSurf, [[G.vbo, 3, "in_pos"], [G.nbo, 3, "in_nrm"], [G.uvbo, 2, "in_uv"]], G.ibo);
+    const d = new Draw(this.pSurf, v, gl.TRIANGLES, G.tris.length, true, tex, { uReveal: 0, uZOff: 3e-5, ...opts });
+    this.opaque.push(d);
+    return d;
+  }
+  lit(color, emissive, localN = I3) {
+    return { uColor: lin(color), uEmissive: lin(emissive), uLocal: gl4(I4()), uLocalN: gl3(localN) };
+  }
+  sphere(color, emissive, localN = I3) {
+    const d = new Draw(this.pLit, this.sphereVao, gl.TRIANGLES, this.sphereCount, true, null, this.lit(color, emissive, localN));
+    this.opaque.push(d);
+    return d;
+  }
+
+  programs() {
+    this.pLine = program(VS_LINE, FS_LINE);
+    this.pPoint = program(VS_POINT, FS_POINT);
+    this.pSurf = program(VS_SURF, FS_SURF);
+    this.pStem = program(VS_SURF, FS_STEM);
+    this.pLit = program(VS_LIT, FS_LIT);
+    this.pPart = program(VS_PART, FS_PART);
+    this.pHigh = program(VS_QUAD, FS_HIGH);
+    this.pBlur = program(VS_QUAD, FS_BLUR);
+    this.pComp = program(VS_QUAD, FS_COMP);
+    this.sceneProgs = [this.pLine, this.pPoint, this.pSurf, this.pStem, this.pLit, this.pPart];
+    const light = unit([0.35, 0.8, 0.9]);
+    for (const p of [this.pSurf, this.pLit]) { gl.useProgram(p.p); setU(p, "uLight", light); }
+    gl.useProgram(this.pStem.p); setU(this.pStem, "uCore", lin("#0b3010")); setU(this.pStem, "uEdge", lin("#6ee05a"));
+    gl.useProgram(this.pHigh.p); setU(this.pHigh, "uTex", 0);
+    gl.useProgram(this.pBlur.p); setU(this.pBlur, "uTex", 0);
+    gl.useProgram(this.pComp.p);
+    ["uScene", "uB0", "uB1", "uB2", "uB3", "uB4"].forEach((n, i) => setU(this.pComp, n, i));
+    const quad = fbuf([-1, -1, 1, -1, -1, 1, 1, 1]);
+    this.qHigh = vao(this.pHigh, [[quad, 2, "in_pos"]]);
+    this.qBlur = vao(this.pBlur, [[quad, 2, "in_pos"]]);
+    this.qComp = vao(this.pComp, [[quad, 2, "in_pos"]]);
+  }
+
+  build() {
+    this.stemCurves = [
+      new Curve([[0, 0, 0], [0.03, 1.0, 0.02], [-0.03, 2.0, 0], [-0.01, 3.0, 0], [0, 3.98, 0]]),
+      new Curve([[0.14, 0, 0.03], [0.15, 1.0, 0.05], [0.18, 2.0, 0.04], [0.24, 2.75, 0.06]]),
+    ];
+    this.stems = this.stemCurves.map(c => new Tube(this, c, 0.034, 90, 8, this.pStem, { uZOff: 0 }, true, true));
+
+    const flowers = [   // C = cœur de la fleur, A = direction où elle regarde, L = longueur des tépales
+      { C: [0.52, 3.02, 0.38], A: [0.42, 0.48, 0.77], L: 1.0, rot: 0.3, src: [1, 1.0], delay: 0.0 },
+      { C: [-0.58, 3.38, 0.18], A: [-0.62, 0.55, 0.56], L: 0.86, rot: 0.9, src: [0, 0.8], delay: 0.15 },
+      { C: [-0.52, 2.38, 0.36], A: [-0.5, 0.12, 0.86], L: 0.74, rot: 0.1, src: [0, 0.56], delay: 0.3 },
+    ];
+    const buds = [
+      { base: [0, 3.98, 0], A: [0.03, 1, 0], L: 0.6, R: 0.11, src: null, delay: 0.0 },
+      { base: [0.62, 3.62, 0.08], A: [0.35, 1, 0.05], L: 0.46, R: 0.085, src: [1, 1.0], delay: 0.4 },
+    ];
+    this.pedicels = [];
+    for (const F of flowers) {
+      F.A = unit(F.A);
+      const start = this.stemCurves[F.src[0]].point(F.src[1]);
+      const tb = new Tube(this, pedicelCurve(start, sub(F.C, mul(F.A, 0.05)), F.A), 0.022, 40, 6, this.pStem, { uZOff: 0 }, true, true);
+      tb.delay = F.delay;
+      this.pedicels.push(tb);
+    }
+    for (const B of buds) {
+      B.A = unit(B.A);
+      if (!B.src) continue;
+      const start = this.stemCurves[B.src[0]].point(B.src[1]);
+      const tb = new Tube(this, pedicelCurve(start, B.base, B.A), 0.02, 40, 6, this.pStem, { uZOff: 0 }, true, true);
+      tb.delay = B.delay;
+      this.pedicels.push(tb);
+    }
+    this.buildLeaves();
+    this.buildBuds(buds);
+    this.flowers = flowers.map(F => this.buildFlower(F));
+    this.buildParticles();
+  }
+
+  buildLeaves() {   // feuilles lancéolées, alternées le long des deux tiges
+    const opts = { uEdge: [0.85, 1.6, 0.7], uSSS: [0.4, 0.9, 0.3], uSSSAmt: 0.25, uRimCol: [0.55, 1.0, 0.45], uRim: 0.35 };
+    this.leaves = [];
+    for (const [stem, n, s0, s1, side0] of [[0, 7, 0.08, 0.5, 0], [1, 6, 0.12, 0.72, 1]]) {
+      for (let i = 0; i < n; i++) {
+        const s = lerp(s0, s1, i / (n - 1)) + (rnd() - 0.5) * 0.02;
+        const S = this.stemCurves[stem].point(s);
+        const phi = ((i + side0) % 2 ? 0 : Math.PI) + (rnd() - 0.5) * 1.4;
+        const L = (0.95 - 0.42 * S[1] / 2.5) * (0.9 + rnd() * 0.2);
+        const t0 = 2.9 + stem * 0.2 + 0.4 + s * 1.7 + rnd() * 0.15;
+        const bend = (rnd() - 0.5) * 0.25;
+        const W = L * 0.15;
+        const O = [Math.cos(phi), 0, Math.sin(phi)], Sd = [-Math.sin(phi), 0, Math.cos(phi)];
+        const G = new Grid(this, 22, 8), P = new Float64Array(G.n * 3);
+        for (let a = 0; a <= G.Nu; a++) for (let b = 0; b <= G.Nv; b++) {
+          const u = G.u[a], sv = G.v[b] * 2 - 1;
+          const w = W * Math.max(Math.sin(Math.PI * u ** 0.75), 0) ** 0.9;
+          const y = L * (0.55 * u - 0.62 * u * u);
+          const k = (a * (G.Nv + 1) + b) * 3;
+          for (let c = 0; c < 3; c++)
+            P[k + c] = S[c] + O[c] * (0.03 + L * u) + [0, 1, 0][c] * (y + Math.abs(sv) * w * 0.3) + Sd[c] * (sv * w + bend * L * u * u);
+        }
+        G.fill(P);
+        this.leaves.push({
+          surf: this.surface(G, this.tex.leaf, opts),
+          wire: this.lines(G.vbo, G.aubo, G.wireIdx(3, 2), 0, "#5fcf4c", "#e8ffd8"),
+          t0,
+        });
+      }
+    }
+  }
+
+  buildBuds(buds) {
+    const opts = { uEdge: [1.5, 1.2, 1.3], uSSS: [0.8, 0.9, 0.5], uSSSAmt: 0.3, uRimCol: [0.8, 1.0, 0.7], uRim: 0.3 };
+    this.buds = [];
+    for (const B of buds) {
+      const A = B.A, [B1, B2] = perpBasis(A);
+      const G = new Grid(this, 24, 18), P = new Float64Array(G.n * 3);
+      for (let a = 0; a <= G.Nu; a++) for (let b = 0; b <= G.Nv; b++) {
+        const u = G.u[a], th = G.v[b] * 2 * Math.PI;
+        let r = B.R * Math.max(Math.sin(Math.PI * u ** 0.7), 0) ** 0.95 * (1 - 0.12 * u);
+        r = Math.max(r, B.R * 0.22 * (1 - u));
+        r *= 1 + 0.07 * Math.cos(3 * th);   // trois côtes, comme un vrai bouton de lys
+        const k = (a * (G.Nv + 1) + b) * 3;
+        for (let c = 0; c < 3; c++) P[k + c] = B.base[c] + A[c] * B.L * u + B1[c] * Math.cos(th) * r + B2[c] * Math.sin(th) * r;
+      }
+      G.fill(P);
+      this.buds.push({ surf: this.surface(G, this.tex.bud, opts), wire: this.lines(G.vbo, G.aubo, G.wireIdx(3, 3), 0, "#d9e8ff", "#ffffff") });
+    }
+  }
+
+  buildFlower(F) {
+    const { C, A, L } = F, [B1, B2] = perpBasis(A);
+    const radial = ang => add(mul(B1, Math.cos(ang)), mul(B2, Math.sin(ang)));
+    const fl = { F };
+    // éclat de splines roses qui jaillit du cœur
+    const pos = [], us = [], tips = [], tus = [];
+    for (let i = 0; i < 44; i++) {
+      const beta = 0.15 + rnd() * 1.1, alpha = rnd() * 2 * Math.PI;
+      const dvec = add(mul(A, Math.cos(beta)), mul(radial(alpha), Math.sin(beta)));
+      const ln = L * (0.16 + rnd() * 0.34), delay = rnd();
+      for (let s = 0; s < 6; s++) for (const k of [s, s + 1]) {
+        pos.push(add(C, mul(dvec, ln * k / 6)));
+        us.push(0.35 * delay + 0.65 * k / 6);
+      }
+      tips.push(add(C, mul(dvec, ln)));
+      tus.push(0.35 * delay + 0.65);
+    }
+    fl.burst = this.lines(fbuf(pos), fbuf(us), null, pos.length, "#ff7fb0", "#ffffff");
+    fl.tips = this.points(fbuf(tips), fbuf(tus), null, tips.length, "#ffc2da", 3.4);
+
+    // 6 tépales : 3 externes (sépales) plus étroits, 3 internes (pétales) plus larges
+    const opts = { uEdge: [2.2, 1.0, 1.5], uSSS: [1.0, 0.55, 0.7], uSSSAmt: 0.55, uRimCol: [1.0, 0.78, 0.88], uRim: 0.3 };
+    fl.tepals = [];
+    for (let k = 0; k < 6; k++) {
+      const inner = k % 2 === 1, Rk = radial(F.rot + k * Math.PI / 3), G = new Grid(this, 28, 10);
+      const tL = L * (inner ? 0.97 : 1.0) * (0.95 + rnd() * 0.08);
+      const tp = { G, Rk, Tk: unit(cross(A, Rk)), inner, L: tL, W: L * (inner ? 0.3 : 0.23), phase: rnd() * 6.28, last: -1 };
+      tp.surf = this.surface(G, this.tex[inner ? "inner" : "outer"], opts);
+      tp.wire = this.lines(G.vbo, G.aubo, G.wireIdx(2, 1), 0, "#e47aa8", "#ffffff");
+      tp.nodes = this.points(G.vbo, G.aubo, G.nodeIdx(3), 0, "#ffd6e6", 3.0);
+      this.shapeTepal(fl, tp, 0.22);
+      fl.tepals.push(tp);
+    }
+
+    // 6 étamines : filet + anthère allongée
+    fl.stamens = [];
+    const Ls = L * 0.58, sx = 0.016, sy = 0.05;
+    for (let k = 0; k < 6; k++) {
+      const Rk = radial(F.rot + k * Math.PI / 3 + Math.PI / 6), Tk = unit(cross(A, Rk));
+      const pts = linspace(0, 1, 6).map(t => add(add(C, mul(A, Ls * 0.92 * t)), mul(Rk, Ls * 0.4 * t ** 1.8)));
+      const tube = new Tube(this, new Curve(pts), 0.0065, 24, 5, this.pLit, this.lit("#e3edc4", "#151a0c"));
+      const local = mmul(translate(pts.at(-1)), basisYTo(add(Tk, mul(A, 0.25))));
+      const d = [1 / sx, 1 / sy, 1 / sx], localN = [];
+      for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) localN.push(local[r * 4 + c] * d[c]);
+      fl.stamens.push({ tube, anther: this.sphere("#b4531f", "#2a0d04", localN), local, size: [sx, sy], sc: -1 });
+    }
+    // pistil + stigmate à trois lobes
+    const Lp = L * 0.68;
+    const pts = linspace(0, 1, 6).map(t => add(add(C, mul(A, Lp * t)), mul(B1, 0.06 * Lp * t * t)));
+    fl.pistil = new Tube(this, new Curve(pts), 0.009, 30, 6, this.pLit, this.lit("#cfe08e", "#141a08"));
+    fl.stigmaPos = pts.at(-1);
+    fl.lobes = [0, 1, 2].map(k => [this.sphere("#8aa83a", "#10180a"), mul(radial(k * 2 * Math.PI / 3), 0.016)]);
+    fl.ss = -1;
+    return fl;
+  }
+
+  shapeTepal(fl, tp, opening) {   // forme d'un tépale selon son ouverture (0.22 fermé, 1 épanoui)
+    if (Math.abs(opening - tp.last) < 1e-4) return;
+    tp.last = opening;
+    const { C, A } = fl.F, { G, Rk, Tk, L, W, inner } = tp;
+    const th0 = lerp(0.1, inner ? 0.55 : 0.62, opening);
+    const th1 = lerp(0.28, inner ? 1.85 : 2.05, opening);
+    const P = new Float64Array(G.n * 3);
+    let spine = add(add(C, mul(Rk, 0.022)), mul(A, inner ? 0 : -0.012));
+    for (let i = 0; i <= G.Nu; i++) {
+      const u = G.u[i], th = th0 + (th1 - th0) * u ** 1.6;
+      const d = add(mul(A, Math.cos(th)), mul(Rk, Math.sin(th)));
+      if (i > 0) spine = add(spine, mul(d, L / G.Nu));
+      const n = cross(d, Tk);
+      const w = W * Math.max(Math.sin(Math.PI * u ** 0.62), 0) ** 0.85;
+      for (let j = 0; j <= G.Nv; j++) {
+        const s = G.v[j] * 2 - 1;
+        const curl = w * 0.32 * s * s * (0.3 + 0.7 * opening) + 0.012 * Math.sin(u * 24 + tp.phase) * Math.abs(s) ** 3 * opening;
+        const k = (i * (G.Nv + 1) + j) * 3;
+        for (let c = 0; c < 3; c++) P[k + c] = spine[c] + Tk[c] * s * w - n[c] * curl;
+      }
+    }
+    G.fill(P);
+  }
+
+  buildParticles() {
+    const n = 260, pos = [], seed = [], size = [], col = [];
+    for (let i = 0; i < n; i++) {
+      if (rnd() < 0.45) pos.push([(rnd() - 0.5) * 2.4, 0.3 + rnd() * 4.3, (rnd() - 0.5) * 1.6]);
+      else pos.push([(rnd() - 0.5) * 5.4, -0.4 + rnd() * 5.6, (rnd() - 0.5) * 4]);
+      seed.push(rnd()); size.push(2.2 + rnd() * 3.8);
+      col.push(lin(rnd() < 0.7 ? "#fff0d2" : rnd() < 0.66 ? "#ffc4dc" : "#c8ffb8"));
+    }
+    const v = vao(this.pPart, [[fbuf(pos), 3, "in_pos"], [fbuf(seed), 1, "in_seed"], [fbuf(size), 1, "in_size"], [fbuf(col), 3, "in_col"]]);
+    this.particles = new Draw(this.pPart, v, gl.POINTS, n, false, null, { uTime: 0, uT: 0 });
+    this.particles.visible = true;
+    this.additive.push(this.particles);
+    // socle : deux anneaux de points
+    const pts = [], us = [];
+    for (const [rad, m] of [[0.62, 72], [0.34, 40]]) for (let i = 0; i < m; i++) {
+      const a = i / m * 2 * Math.PI;
+      pts.push([Math.cos(a) * rad + 0.07, 0, Math.sin(a) * rad + 0.02]);
+      us.push(i / m);
+    }
+    this.ring = this.points(fbuf(pts), fbuf(us), null, pts.length, "#9fb2ff", 2.4, 0.45);
+    this.ring.visible = true;
+  }
+
+  // la ligne de temps : état de chaque objet à l'instant t
+  update(t, clk) {
+    this.particles.u.uTime = clk; this.particles.u.uT = t;
+    this.ring.u.uDraw = easeIO(ramp(t, 0.2, 2.0));
+    this.model = rotY(Math.sin(clk * 0.22) * 0.16);   // léger balancement
+
+    this.stems.forEach((s, i) => {   // ÉTAPE 01 : tiges
+      const d = i * 0.2, g = easeIO(ramp(t, 2.9 + d, 4.8 + d));
+      s.showGuide(easeIO(ramp(t, 2.2 + d, 3.6 + d)), 0.85 * (1 - ramp(t, 5.0, 6.6)));
+      s.grow(g); s.showSpark(g);
+    });
+    for (const lf of this.leaves) {   // ÉTAPE 01 : feuilles
+      const t0 = lf.t0, w = easeIO(ramp(t, t0, t0 + 0.9));
+      lf.wire.u.uDraw = w;
+      lf.wire.u.uOpacity = 0.9 - 0.62 * ramp(t, t0 + 1.6, t0 + 2.6);
+      lf.wire.visible = w > 0;
+      const f = easeOut(ramp(t, t0 + 0.7, t0 + 1.9));
+      lf.surf.u.uReveal = f; lf.surf.visible = f > 0;
+    }
+    for (const p of this.pedicels) {   // ÉTAPE 02 : pédicelles
+      const a = 7.8 + p.delay, g = easeIO(ramp(t, a, a + 1.0));
+      p.showGuide(easeIO(ramp(t, a - 0.3, a + 0.6)), 0.8 * (1 - ramp(t, a + 1.2, a + 2.2)));
+      p.grow(g); p.showSpark(g);
+    }
+    this.buds.forEach((b, i) => {   // boutons
+      const a = 8.5 + i * 0.3, w = easeIO(ramp(t, a, a + 1.2)), wo = 0.95 * (1 - ramp(t, 16.4, 18.4));
+      b.wire.u.uDraw = w; b.wire.u.uOpacity = wo; b.wire.visible = w > 0 && wo > 0.01;
+      const f = easeOut(ramp(t, 14.0 + i * 0.4, 15.8 + i * 0.4));
+      b.surf.u.uReveal = f; b.surf.visible = f > 0;
+    });
+    this.flowers.forEach((fl, fi) => {
+      const d = fi * 0.3;
+      const bd = easeOut(ramp(t, 8.7 + d, 9.9 + d)), bo = 1 - ramp(t, 14.2 + d, 15.8 + d);
+      for (const [key, op] of [["burst", bo * 0.9], ["tips", bo]]) {
+        fl[key].u.uDraw = bd; fl[key].u.uOpacity = op; fl[key].visible = bd > 0 && bo > 0.01;
+      }
+      const opening = 0.22 + 0.78 * easeIO(ramp(t, 9.6 + d, 13.2 + d));   // ÉTAPE 02 : ouverture
+      const wd = easeIO(ramp(t, 9.5 + d, 11.3 + d));
+      const wo = 1 - ramp(t, 16.4 + d * 0.5, 18.4 + d * 0.5);
+      const fill = easeOut(ramp(t, 13.4 + d * 1.2, 16.8 + d * 1.2));   // ÉTAPE 03 : couleur
+      for (const tp of fl.tepals) {
+        if (wd > 0) this.shapeTepal(fl, tp, opening);
+        const draw = clamp01(wd * 1.08 - (tp.inner ? 0.08 : 0));
+        for (const [key, op] of [["wire", wo * 0.95], ["nodes", wo]]) {
+          tp[key].u.uDraw = draw; tp[key].u.uOpacity = op; tp[key].visible = wd > 0 && wo > 0.01;
+        }
+        tp.surf.u.uReveal = fill; tp.surf.visible = fill > 0;
+      }
+      fl.stamens.forEach((st, k) => {   // ÉTAPE 04 : étamines
+        const a = 18.3 + d + k * 0.07;
+        st.tube.grow(easeIO(ramp(t, a, a + 1.4)));
+        const sc = easeBack(ramp(t, a + 1.2, a + 1.9));
+        if (Math.abs(sc - st.sc) > 1e-5) {
+          st.sc = sc;
+          st.anther.visible = sc > 0.001;
+          if (sc > 0.001) st.anther.u.uLocal = gl4(mmul(st.local, scale(st.size[0] * sc, st.size[1] * sc, st.size[0] * sc)));
+        }
+      });
+      const pa = 18.5 + d;
+      fl.pistil.grow(easeIO(ramp(t, pa, pa + 1.6)));
+      const ss = easeBack(ramp(t, pa + 1.4, pa + 2.1));
+      if (Math.abs(ss - fl.ss) > 1e-5) {
+        fl.ss = ss;
+        for (const [lobe, off] of fl.lobes) {
+          lobe.visible = ss > 0.001;
+          if (ss > 0.001) lobe.u.uLocal = gl4(mmul(mmul(mmul(translate(fl.stigmaPos), scale(ss)), translate(off)), scale(0.021)));
+        }
+      }
+    });
+    this.bloomStrength = 0.36 + 0.3 * Math.exp(-(((t - END) / 0.6) ** 2));   // éclair final
+  }
+
+  // rendu
+  resize(W, Hh) {
+    this.size = [W, Hh];
+    this.pointScale = 8.0 * Hh / 844.0;
+    const fmt = HALF ? [gl.RGBA16F, gl.HALF_FLOAT] : [gl.RGBA8, gl.UNSIGNED_BYTE];
+    const tex = (w, h) => {
+      const t = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texImage2D(gl.TEXTURE_2D, 0, fmt[0], w, h, 0, gl.RGBA, fmt[1], null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      return t;
+    };
+    const fbo = (t, depth = null) => {
+      const f = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+      if (depth) gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+      return f;
+    };
+    // on libère les anciennes cibles
+    for (const o of this.gpuTargets || []) {
+      if (o instanceof WebGLTexture) gl.deleteTexture(o);
+      else if (o instanceof WebGLFramebuffer) gl.deleteFramebuffer(o);
+      else gl.deleteRenderbuffer(o);
+    }
+    const keep = [];
+    this.tScene = tex(W, Hh); keep.push(this.tScene);
+    this.fboMS = null;
+    const samples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES));
+    if (samples > 1) {   // anticrénelage : 4 échantillons par pixel
+      const rb = gl.createRenderbuffer();
+      gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, fmt[0], W, Hh);
+      const db = gl.createRenderbuffer();
+      gl.bindRenderbuffer(gl.RENDERBUFFER, db);
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.DEPTH_COMPONENT24, W, Hh);
+      const f = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, db);
+      keep.push(rb, db, f);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) this.fboMS = f;
+      this.fboScene = fbo(this.tScene); keep.push(this.fboScene);
+    }
+    if (!this.fboMS) {
+      const db = gl.createRenderbuffer();
+      gl.bindRenderbuffer(gl.RENDERBUFFER, db);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, W, Hh);
+      this.fboScene = fbo(this.tScene, db); keep.push(db, this.fboScene);
+    }
+    const hw = Math.max(1, W >> 1), hh = Math.max(1, Hh >> 1);
+    this.tHp = tex(hw, hh); this.fboHp = fbo(this.tHp); keep.push(this.tHp, this.fboHp);
+    this.levels = [3, 5, 7, 9, 11].map((r, i) => {   // 5 niveaux de flou, de plus en plus larges
+      const w = Math.max(1, hw >> i), h = Math.max(1, hh >> i);
+      const th = tex(w, h), tv = tex(w, h), fh = fbo(th), fv = fbo(tv);
+      keep.push(th, tv, fh, fv);
+      return { r, w, h, inv: [1 / w, 1 / h], th, tv, fh, fv };
+    });
+    this.gpuTargets = keep;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  render(eye, look) {
+    const [W, Hh] = this.size;
+    const proj = gl4(perspective(FOV, W / Hh, 0.1, 100.0)), view = gl4(lookAt(eye, look)), model = gl4(this.model);
+    for (const p of this.sceneProgs) {
+      gl.useProgram(p.p);
+      setU(p, "uProj", proj); setU(p, "uView", view); setU(p, "uModel", model);
+      setU(p, "uCam", eye); setU(p, "uScale", this.pointScale);
+    }
+    // 1) la scène : objets pleins, puis lignes et points lumineux (additifs)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboMS || this.fboScene);
+    gl.viewport(0, 0, W, Hh);
+    gl.depthMask(true);
+    gl.clearColor(0.0015, 0.0018, 0.0033, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    for (const d of this.opaque) d.render();
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+    gl.depthMask(false);
+    for (const d of this.additive) d.render();
+    gl.depthMask(true);
+    gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+    if (this.fboMS) {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.fboMS);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.fboScene);
+      gl.blitFramebuffer(0, 0, W, Hh, 0, 0, W, Hh, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    }
+    // 2) bloom : on isole les zones très claires et on les floute à plusieurs échelles
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboHp);
+    gl.viewport(0, 0, Math.max(1, W >> 1), Math.max(1, Hh >> 1));
+    gl.useProgram(this.pHigh.p);
+    gl.bindTexture(gl.TEXTURE_2D, this.tScene);
+    gl.bindVertexArray(this.qHigh);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    let src = this.tHp;
+    gl.useProgram(this.pBlur.p);
+    gl.bindVertexArray(this.qBlur);
+    for (const lv of this.levels) {
+      gl.viewport(0, 0, lv.w, lv.h);
+      setU(this.pBlur, "uInvSize", lv.inv); setU(this.pBlur, "uRadius", lv.r);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, lv.fh);
+      gl.bindTexture(gl.TEXTURE_2D, src);
+      setU(this.pBlur, "uDir", [1, 0]);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, lv.fv);
+      gl.bindTexture(gl.TEXTURE_2D, lv.th);
+      setU(this.pBlur, "uDir", [0, 1]);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      src = lv.tv;
+    }
+    // 3) composition finale à l'écran (+ voile)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, Hh);
+    gl.useProgram(this.pComp.p);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.tScene);
+    this.levels.forEach((lv, i) => { gl.activeTexture(gl.TEXTURE1 + i); gl.bindTexture(gl.TEXTURE_2D, lv.tv); });
+    setU(this.pComp, "uStrength", this.bloomStrength);
+    gl.bindVertexArray(this.qComp);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+}
+
+// 9. Textes à l'écran (canvas 2D par-dessus la 3D) ------------------------------------
+const hudCanvas = document.getElementById("hud"), hc = hudCanvas.getContext("2d");
+const FG = "#e8eaf3", MUTED = "#7d849b", PETAL = "#f2a2c2";
+const MONO = 'Menlo, ui-monospace, "SF Mono", Monaco, "DejaVu Sans Mono", monospace';
+const SERIF = 'Georgia, Palatino, Baskerville, "Times New Roman", serif';
+const SHOW_STAGES = false;   // journal des étapes (ÉTAPE 00…) et compteur 00/04 : masqués
+const K = 1.1, TRACK = 1.7 * K, LINE_H = 19 * K;
+const safe = { t: 0, r: 0, b: 0, l: 0 };
+function readSafe() {
+  const cs = getComputedStyle(document.getElementById("safe"));
+  safe.t = parseFloat(cs.paddingTop) || 0; safe.r = parseFloat(cs.paddingRight) || 0;
+  safe.b = parseFloat(cs.paddingBottom) || 0; safe.l = parseFloat(cs.paddingLeft) || 0;
+}
+function spaced(text, x, y, color, font) {   // texte avec espacement entre les lettres
+  hc.font = font; hc.fillStyle = color;
+  for (const ch of text) { hc.fillText(ch, x, y); x += hc.measureText(ch).width + TRACK; }
+  return x - TRACK;
+}
+function spacedWidth(text, font) {
+  hc.font = font;
+  let w = 0;
+  for (const ch of text) w += hc.measureText(ch).width + TRACK;
+  return Math.max(0, w - TRACK);
+}
+const fSmall = `${Math.round(10.5 * K)}px ${MONO}`, fLabel = `${Math.round(11.5 * K)}px ${MONO}`;
+const fTitle = `italic ${Math.round(52 * K)}px ${SERIF}`;
+const hud = {
+  pad: 24 * K,
+  get barY() { return view.h - 48 * K - safe.b; },
+  get x0() { return this.pad + safe.l; },
+  get x1() { return view.w - this.pad - safe.r; },
+  hit(x, y) { return x >= this.x0 - 14 && x <= this.x1 + 14 && Math.abs(y - this.barY) <= 22; },
+  progressAt(x) { return clamp01((x - this.x0) / (this.x1 - this.x0)); },
+  draw(lines, cursor, count, readout, progress) {
+    const { w, h } = view, k = K, pad = this.pad;
+    hc.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
+    hc.clearRect(0, 0, w, h);
+    hc.textBaseline = "top";
+    // titre + filet dégradé
+    const tx = pad - 2 * k + safe.l, ty = 16 * k + safe.t;
+    hc.font = fTitle; hc.fillStyle = FG;
+    hc.fillText("Lilies", tx, ty);
+    const ry = ty + 52 * k * 1.2 + 4 * k, rw = Math.min(220 * k, w / 2);
+    const g = hc.createLinearGradient(pad + safe.l, 0, pad + safe.l + rw, 0);
+    g.addColorStop(0, "rgba(232,234,243,0.7)"); g.addColorStop(1, "rgba(232,234,243,0)");
+    hc.fillStyle = g; hc.fillRect(pad + safe.l, ry, rw, Math.max(1, k));
+    // journal : la ligne en cours juste au-dessus de la barre, les précédentes remontent
+    const x0 = this.x0, x1 = this.x1, by = this.barY;
+    const base = by - 20 * k - LINE_H;
+    if (SHOW_STAGES) lines.forEach((text, i) => {
+      const cur = i === lines.length - 1, y = base - (lines.length - 1 - i) * LINE_H;
+      const end = spaced(text, x0, y, cur ? FG : MUTED, fLabel);
+      if (cur && cursor) { hc.fillStyle = FG; hc.fillRect(end + TRACK, y + 1, Math.max(2, 6 * k), Math.round(11.5 * k)); }
+    });
+    // barre de progression
+    const xp = lerp(x0, x1, progress);
+    hc.fillStyle = "rgba(232,234,243,0.18)"; hc.fillRect(x0, by - k / 2, x1 - x0, k);
+    if (xp > x0) {
+      const lg = hc.createLinearGradient(x0, 0, xp, 0);
+      lg.addColorStop(0, FG); lg.addColorStop(1, PETAL);
+      hc.fillStyle = lg; hc.fillRect(x0, by - k / 2, xp - x0, k);
+    }
+    const r = 4.5 * k;
+    hc.save();
+    hc.shadowColor = "rgba(242,162,194,0.75)"; hc.shadowBlur = 14 * k;
+    hc.beginPath(); hc.arc(xp, by, r, 0, 2 * Math.PI); hc.fillStyle = FG; hc.fill();
+    hc.restore();
+    // ligne sous la barre
+    const y3 = by + 14 * k;
+    spaced(readout, x0, y3, MUTED, fSmall);
+    if (SHOW_STAGES) spaced(count, x1 - spacedWidth(count, fSmall), y3, PETAL, fSmall);
+  },
+};
+
+// 10. Caméra orbitale ----------------------------------------------------------------
+class Orbit {
+  constructor(target, aspect) {
+    this.target = target;
+    const off = [0, 0.3, 12.0];
+    this.az = this.azGoal = 0;
+    this.pol = this.polGoal = Math.acos(off[1] / norm(off));
+    this.base = this.baseFor(aspect);
+    this.dmin = this.base * 0.72; this.dmax = this.base * 1.25;
+    this.dist = this.distGoal = this.base;
+  }
+  baseFor(aspect) {   // recule assez pour que tout tienne à l'écran
+    const tan = Math.tan(FOV * Math.PI / 360);
+    return Math.max(3.3 / tan, 1.9 / (tan * aspect));
+  }
+  setAspect(aspect) {
+    const nb = this.baseFor(aspect), k = nb / this.base;
+    this.base = nb; this.dmin = nb * 0.72; this.dmax = nb * 1.25;
+    this.dist *= k; this.distGoal = clamp(this.distGoal * k, this.dmin, this.dmax);
+  }
+  drag(dx, dy, height) {
+    const sp = 2 * Math.PI / height * 0.55;
+    this.azGoal = clamp(this.azGoal - dx * sp, -0.85, 0.85);
+    this.polGoal = clamp(this.polGoal - dy * sp, 1.12, 1.84);
+  }
+  zoom(steps) { this.distGoal = clamp(this.distGoal * 0.92 ** steps, this.dmin, this.dmax); }
+  update(dt) {
+    const a = 1 - Math.exp(-dt * 9);
+    this.az += (this.azGoal - this.az) * a;
+    this.pol += (this.polGoal - this.pol) * a;
+    this.dist += (this.distGoal - this.dist) * a;
+  }
+  eye() {
+    const sp = Math.sin(this.pol);
+    return add(this.target, mul([sp * Math.sin(this.az), Math.cos(this.pol), sp * Math.cos(this.az)], this.dist));
+  }
+}
+
+// 11. Programme principal -------------------------------------------------------------
+const view = { w: 1, h: 1, dpr: 1 };
+const MAX_PIXELS = 3.4e6;   // garde l'iPad fluide : on plafonne la définition du rendu 3D
+let lily, orbit;
+
+function resize() {
+  readSafe();
+  view.w = window.innerWidth; view.h = window.innerHeight;
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (view.w * view.h * dpr * dpr > MAX_PIXELS) dpr = Math.sqrt(MAX_PIXELS / (view.w * view.h));
+  const W = Math.max(1, Math.round(view.w * dpr)), Hh = Math.max(1, Math.round(view.h * dpr));
+  canvas.width = W; canvas.height = Hh;
+  view.dpr = Math.min(window.devicePixelRatio || 1, 3);
+  hudCanvas.width = Math.round(view.w * view.dpr); hudCanvas.height = Math.round(view.h * view.dpr);
+  lily.resize(W, Hh);
+  orbit.setAspect(W / Hh);
+}
+
+function stageAt(t) { let k = 0; STAGES.forEach(([at], i) => { if (t >= at) k = i; }); return k; }
+function readoutText(vertices, t, paused) {
+  const n = Math.floor(vertices).toString().replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+  return `SOMMETS ${n} · T+${Math.min(t, END).toFixed(1).replace(".", ",")} S` + (paused ? " · EN PAUSE" : "");
+}
+
+let t = 0, clk = 0, paused = false, scrubbing = false, stage = -1, typeStart = 0, last = performance.now();
+const bPause = document.getElementById("bPause");
+function setPaused(p) { paused = p; bPause.textContent = p ? "LECTURE" : "PAUSE"; }
+const replay = () => { t = 0; stage = -1; setPaused(false); };
+const jump = d => { t = clamp(t + d, 0, END); };
+
+// gestes : 1 doigt tourne, 2 doigts zooment, la barre déplace dans le temps
+const ptrs = new Map();
+let pinch = null;
+canvas.addEventListener("pointerdown", e => {
+  canvas.setPointerCapture?.(e.pointerId);
+  ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (ptrs.size === 1 && hud.hit(e.clientX, e.clientY)) { scrubbing = true; t = hud.progressAt(e.clientX) * END; }
+  if (ptrs.size === 2) {
+    scrubbing = false;
+    const [a, b] = [...ptrs.values()];
+    pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), goal: orbit.distGoal };
+  }
+});
+canvas.addEventListener("pointermove", e => {
+  const p = ptrs.get(e.pointerId);
+  if (!p) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX; p.y = e.clientY;
+  if (ptrs.size >= 2 && pinch) {
+    const [a, b] = [...ptrs.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (d > 0) orbit.distGoal = clamp(pinch.goal * pinch.d / d, orbit.dmin, orbit.dmax);
+  } else if (scrubbing) {
+    t = hud.progressAt(e.clientX) * END;
+  } else if (ptrs.size === 1) {
+    orbit.drag(dx, dy, view.h);
+  }
+});
+const up = e => {
+  ptrs.delete(e.pointerId);
+  if (ptrs.size < 2) pinch = null;
+  if (ptrs.size === 0) scrubbing = false;
+};
+canvas.addEventListener("pointerup", up);
+canvas.addEventListener("pointercancel", up);
+canvas.addEventListener("wheel", e => { e.preventDefault(); orbit.zoom(-e.deltaY / (e.deltaMode ? 3 : 100)); }, { passive: false });
+for (const ev of ["gesturestart", "gesturechange", "gestureend"]) document.addEventListener(ev, e => e.preventDefault());
+document.addEventListener("touchmove", e => e.preventDefault(), { passive: false });
+addEventListener("keydown", e => {
+  if (e.code === "Space") { e.preventDefault(); setPaused(!paused); }
+  else if (e.code === "KeyR") replay();
+  else if (e.code === "ArrowRight") jump(1);
+  else if (e.code === "ArrowLeft") jump(-1);
+});
+bPause.addEventListener("click", () => setPaused(!paused));
+document.getElementById("bReplay").addEventListener("click", replay);
+document.getElementById("bBack").addEventListener("click", () => jump(-1));
+document.getElementById("bFwd").addEventListener("click", () => jump(1));
+const bFull = document.getElementById("bFull");
+const root = document.documentElement;
+const fsEnter = root.requestFullscreen || root.webkitRequestFullscreen;
+if (!fsEnter) bFull.style.display = "none";
+bFull.addEventListener("click", () => {
+  try {
+    if (document.fullscreenElement || document.webkitFullscreenElement) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+    else { const r = fsEnter.call(root); if (r && r.catch) r.catch(() => { bFull.style.display = "none"; }); }
+  } catch (_) { bFull.style.display = "none"; }
+});
+canvas.addEventListener("webglcontextlost", e => e.preventDefault());
+canvas.addEventListener("webglcontextrestored", () => location.reload());
+
+function frame(nowMs) {
+  const dt = Math.min((nowMs - last) / 1000, 0.05), now = nowMs / 1000;
+  last = nowMs;
+  if (!(paused || scrubbing)) t = Math.min(t + dt, END + 60);
+  clk += dt;
+  // texte de l'étape, tapé lettre par lettre
+  const s = stageAt(t);
+  if (s !== stage) { stage = s; typeStart = now; }
+  const [, label, count] = STAGES[s];
+  const n = Math.floor((now - typeStart) / 0.024) * 2 + 2;
+  const typing = n < label.length;
+  const lines = STAGES.slice(0, s).map(x => x[1]).concat([typing ? label.slice(0, n) : label]);
+  const progress = clamp01(t / END);
+  hud.draw(lines, typing, count, readoutText(lily.vtotal * progress, t, paused), progress);
+  orbit.update(dt);
+  lily.update(t, clk);
+  lily.render(orbit.eye(), orbit.target);
+  requestAnimationFrame(frame);
+}
+
+try {
+  lily = new Lily();
+  orbit = new Orbit(TARGET, innerWidth / innerHeight);
+  resize();
+  addEventListener("resize", resize);
+  addEventListener("orientationchange", () => setTimeout(resize, 250));
+  msg.remove();
+  last = performance.now();
+  requestAnimationFrame(frame);
+} catch (err) {
+  msg.textContent = "Le lys n'a pas pu démarrer : " + err.message;
+  console.error(err);
+}
+}
+</script>
+</body>
+</html>
